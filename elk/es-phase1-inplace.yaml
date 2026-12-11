@@ -1,0 +1,149 @@
+# PHASE 1: in-place changes, no storage migration. Safe to roll out first.
+# ECK owns the elasticsearch-es-* StatefulSets, so edit the Elasticsearch resource, never the StatefulSets
+# (ECK reverts direct edits). This is a MERGE PATCH that replaces spec.nodeSets as a whole and leaves
+# everything else in your Elasticsearch resource (version, http/TLS, auth, secureSettings...) untouched.
+#
+#   kubectl -n logging get elasticsearch elasticsearch -o yaml > es-backup.yaml        # keep this
+#   # copy any extra per-nodeSet "config:" keys you have in es-backup.yaml into the matching nodeSet below
+#   kubectl -n logging patch elasticsearch elasticsearch --type merge --patch-file es-phase1-inplace.yaml --dry-run=server -o yaml | diff es-backup.yaml - | less
+#   kubectl -n logging patch elasticsearch elasticsearch --type merge --patch-file es-phase1-inplace.yaml
+#   watch kubectl -n logging get elasticsearch,pods     # ECK rolls one pod at a time, waits for green
+#
+# What changes vs today:
+#  - masters 2 -> 3. With 2 master-eligible nodes ES keeps only ONE in the voting configuration, so losing
+#    that one pod (node reboot, eviction) leaves the cluster with no master: no indexing, no searches.
+#  - ES pods get real memory and CPU requests. Today every node has a 2Gi limit -> auto heap of ~1GB, and
+#    no CPU request at all, so ES is starved first whenever a node is busy.
+#  - the "data" nodeSet loses the generic "data" role (which can hold ANY tier, so hot indices land on it
+#    unpredictably) and becomes a proper hot node. ml is dropped: it needs a Platinum/Enterprise or trial
+#    license; keep "ml" in its roles if you do run ML jobs.
+#  - required anti-affinity so two copies of the same thing never share a Kubernetes node.
+#  - volumeClaimTemplates are copied unchanged on purpose (ECK rejects storage-class changes in place; see phase 2).
+#
+# Sizing: these fit roughly 3x2 + 4x6 + 2x4 = 38Gi of RAM. If your nodes cannot fit it, the floor is
+# 4Gi for hot nodes; masters and warm can stay at 2Gi / 4Gi.
+spec:
+  updateStrategy:
+    changeBudget:
+      maxSurge: 1
+      maxUnavailable: 1
+  nodeSets:
+  - name: masters
+    count: 3
+    config:
+      node.roles: ["master"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-masters
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: 500m, memory: 2Gi}
+            limits:   {cpu: "1", memory: 2Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 50Gi}}
+        storageClassName: rook-cephfs-delete
+
+  - name: hot
+    count: 2
+    config:
+      node.roles: ["data_hot", "data_content", "ingest"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-hot
+        containers:
+        - name: elasticsearch
+          resources:              # heap is auto-sized to 50% of the memory limit
+            requests: {cpu: "2", memory: 6Gi}
+            limits:   {cpu: "4", memory: 6Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 50Gi}}
+        storageClassName: rook-cephfs-delete
+
+  - name: data                    # becomes a second pair of hot nodes (more indexing TPS)
+    count: 2
+    config:
+      node.roles: ["data_hot", "data_content", "ingest", "transform"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-data
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: "2", memory: 6Gi}
+            limits:   {cpu: "4", memory: 6Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 50Gi}}
+        storageClassName: rook-cephfs-delete
+
+  - name: warm
+    count: 2
+    config:
+      node.roles: ["data_warm"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-warm
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: "1", memory: 4Gi}
+            limits:   {cpu: "2", memory: 4Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 50Gi}}
+        storageClassName: rook-cephfs-delete

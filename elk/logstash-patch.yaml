@@ -1,0 +1,77 @@
+# Logstash (ECK "Logstash" resource, namespace logging). Merge-patch it, don't edit the logstash-ls StatefulSet.
+#
+#   kubectl -n logging get logstash logstash -o yaml > ls-backup.yaml
+#   kubectl -n logging patch logstash logstash --type merge --patch-file logstash-patch.yaml --dry-run=server -o yaml | diff ls-backup.yaml - | less
+#
+# What changes vs today and why:
+#  - pipeline.workers pinned to the CPU you actually give the pod. Unset, Logstash starts one worker per HOST
+#    core (could be 16-64) inside a 2-CPU limit, so it spends its time being CPU-throttled.
+#  - persisted queue: today events in flight live only in memory, so a pod restart or OOM loses them.
+#    With queue.type: persisted Logstash acks the sender only after writing to disk, and absorbs ES slowdowns
+#    (e.g. while the nightly report runs) instead of pushing back on your log sources.
+#  - heap pinned (Xms=Xmx) with headroom inside the container for the queue page cache and Ruby filters.
+#  - 120s grace so Logstash can flush and close the queue cleanly on rollouts (today 30s).
+#  - spread over nodes (today no anti-affinity at all; all 3 can land on one node).
+#
+# NOTE on the queue volume: today logstash-data is a 2Gi CephFS ReadWriteMany claim. ECK cannot change a
+# Logstash volumeClaimTemplate in place, so to move the queue to RBD you must delete and re-create the Logstash
+# resource with the volumeClaimTemplates below (senders retry while it is down; with TCP/Beats nothing is lost,
+# with UDP syslog anything sent during the gap is lost). If you prefer not to, keep your current claim but at
+# least set queue.max_bytes below what it can hold (e.g. 1500mb for the 2Gi claim).
+spec:
+  count: 3
+  config:
+    pipeline.workers: 2
+    pipeline.batch.size: 1000
+    pipeline.batch.delay: 50
+    queue.type: persisted
+    queue.max_bytes: 8gb
+    queue.drain: false
+    # dead letter queue keeps mapping-conflict events instead of dropping them (elasticsearch output only)
+    dead_letter_queue.enable: true
+    dead_letter_queue.max_bytes: 1gb
+  volumeClaimTemplates:
+  - metadata:
+      name: logstash-data
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources:
+        requests:
+          storage: 12Gi
+      storageClassName: ceph-rbd-delete
+  podTemplate:
+    spec:
+      terminationGracePeriodSeconds: 120
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  logstash.k8s.elastic.co/name: logstash
+      containers:
+      - name: logstash
+        env:
+        - name: LS_JAVA_OPTS
+          value: "-Xms1536m -Xmx1536m"
+        resources:
+          requests: {cpu: "2", memory: 3Gi}
+          limits:   {cpu: "2", memory: 3Gi}
+        livenessProbe:
+          httpGet: {path: /, port: 9600, scheme: HTTP}
+          initialDelaySeconds: 120
+          periodSeconds: 20
+          timeoutSeconds: 5
+          failureThreshold: 6
+
+# Pipeline side (in your pipelines / elasticsearch output, not part of this patch):
+#  - If the syslog input is UDP, it drops packets silently under load (and kube-proxy UDP load balancing is
+#    uneven). Prefer TCP syslog from senders. If UDP must stay:
+#      udp { port => 5514 workers => 2 queue_size => 20000 receive_buffer_bytes => 16777216 }
+#    and raise net.core.rmem_max on the nodes to at least that buffer size.
+#  - elasticsearch output: avoid document_id/upserts unless you need dedup (they turn appends into
+#    read-modify-write); write to a data stream or ILM-managed alias, not daily index names you create by hand.
+#  - ruby filters run per event; move heavy ones to dissect/grok where possible and check per-plugin time with
+#    curl -s localhost:9600/_node/stats/pipelines?pretty  (look at duration_in_millis per filter).

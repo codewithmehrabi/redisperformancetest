@@ -1,0 +1,62 @@
+# Redis throughput/latency benchmark with memtier_benchmark.
+#
+# Run it against a COPY of your Redis, not production: a full benchmark writes ~1-2GB of keys, and your
+# production config disables FLUSHDB/FLUSHALL, so you could not clean up. A copy also lets you A/B configs.
+#
+#   kubectl create ns caching-bench
+#   helm get values redis -n caching > values-current.yaml
+#   helm install redis bitnami/redis --version 20.2.1 -n caching-bench -f values-current.yaml -f ../redis/values-tuned.yaml
+#   # find the master:
+#   kubectl -n caching-bench exec redis-node-0 -c sentinel -- redis-cli -p 26379 sentinel get-master-addr-by-name npsmaster
+#   # put that host into REDIS_HOST below, then:
+#   kubectl apply -f redis-memtier-job.yaml && kubectl -n caching-bench logs -f job/redis-memtier
+#
+# Mirror the image to repo.nps.local:5000 first if the cluster has no internet.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: redis-memtier
+  namespace: caching-bench
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      affinity:
+        podAntiAffinity:            # never run the load generator on a Redis node: it would steal its CPU
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: redis
+      containers:
+      - name: memtier
+        image: redislabs/memtier_benchmark:2.0.0
+        env:
+        - name: REDIS_HOST
+          value: redis-node-0.redis-headless.caching-bench.svc.cluster.local   # <- the current master
+        - name: TEST_TIME
+          value: "300"
+        - name: KEYS
+          value: "1000000"
+        resources:
+          requests: {cpu: "4", memory: 1Gi}
+          limits:   {cpu: "4", memory: 1Gi}
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          set -e
+          common="-s $REDIS_HOST -p 6379 --protocol=redis --hide-histogram --print-percentiles=50,99,99.9 --key-maximum=$KEYS"
+          run() { name=$1; shift; echo; echo "===== $name ====="; memtier_benchmark $common "$@" | grep -E "^(Type|Sets|Gets|Totals|-)" ; }
+
+          echo "### prefill $KEYS keys of 512B"
+          memtier_benchmark $common --threads=4 --clients=25 --ratio=1:0 --data-size=512 --key-pattern=P:P --requests=allkeys --hide-histogram | tail -n 8
+
+          # Scenario matrix. Columns to compare: Ops/sec (TPS), p99 and p99.9 latency (ms).
+          run "read-heavy 1:10, 512B, 200 conns, no pipeline"  --threads=4 --clients=50 --ratio=1:10 --data-size=512  --key-pattern=R:R --test-time=$TEST_TIME
+          run "balanced 1:1, 512B, 200 conns, no pipeline"     --threads=4 --clients=50 --ratio=1:1  --data-size=512  --key-pattern=R:R --test-time=$TEST_TIME
+          run "write-heavy 1:0, 512B, 200 conns"               --threads=4 --clients=50 --ratio=1:0  --data-size=512  --key-pattern=R:R --test-time=$TEST_TIME
+          run "balanced 1:1, 4KB values"                       --threads=4 --clients=50 --ratio=1:1  --data-size=4096 --key-pattern=R:R --test-time=$TEST_TIME
+          run "balanced 1:1, 512B, pipeline 16"                --threads=4 --clients=50 --ratio=1:1  --data-size=512  --key-pattern=R:R --pipeline=16 --test-time=$TEST_TIME
+          run "low concurrency 1:1, 8 conns (latency floor)"   --threads=2 --clients=4  --ratio=1:1  --data-size=512  --key-pattern=R:R --test-time=120
+          echo; echo "### done"

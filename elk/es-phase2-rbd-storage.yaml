@@ -1,0 +1,110 @@
+# PHASE 2: move Elasticsearch data from CephFS (shared network filesystem) to Ceph RBD (block device).
+# This is the single biggest indexing-throughput and stability win, and the riskiest step, so do it after
+# phase 1 is green and AFTER taking a snapshot (see README, "Before phase 2").
+#
+# Why: Lucene does constant small fsyncs, renames and mmap reads. On CephFS every one of those goes through
+# the metadata server; Elastic explicitly advises against network filesystems for data paths. RBD looks like
+# a local disk to ES. Your Redis already uses ceph-rbd-delete, so the class exists.
+#
+# How ECK does it: storage class cannot change in place, so each nodeSet gets a NEW name. ECK creates the new
+# pods, moves shards onto them, then drains and deletes the old ones (masters one at a time, with voting
+# exclusions). Apply it the same way as phase 1 (merge patch, dry-run + diff first).
+#
+# Data-path pods are renamed: elasticsearch-es-hot-rbd-0 etc. Anything that addresses pods by name must follow.
+# If ceph-rbd has a "retain" class in your cluster, prefer it for ES data.
+spec:
+  updateStrategy:
+    changeBudget:
+      maxSurge: 1
+      maxUnavailable: 1
+  nodeSets:
+  - name: masters-rbd
+    count: 3
+    config:
+      node.roles: ["master"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/node-master: "true"
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: 500m, memory: 2Gi}
+            limits:   {cpu: "1", memory: 2Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}   # masters hold only cluster state
+        storageClassName: ceph-rbd-delete
+
+  - name: hot-rbd                 # replaces both "hot" and "data"
+    count: 4
+    config:
+      node.roles: ["data_hot", "data_content", "ingest", "transform"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            # 4 hot pods: required spreading needs >=4 schedulable nodes. Switch to preferred if you have fewer.
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-hot-rbd
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: "2", memory: 6Gi}
+            limits:   {cpu: "4", memory: 6Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 100Gi}}  # size from your real ingest/day x hot days x 2 (replica)
+        storageClassName: ceph-rbd-delete
+
+  - name: warm-rbd
+    count: 2
+    config:
+      node.roles: ["data_warm"]
+    podTemplate:
+      spec:
+        initContainers:
+        - name: sysctl
+          securityContext: {privileged: true, runAsUser: 0}
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  elasticsearch.k8s.elastic.co/cluster-name: elasticsearch
+                  elasticsearch.k8s.elastic.co/statefulset-name: elasticsearch-es-warm-rbd
+        containers:
+        - name: elasticsearch
+          resources:
+            requests: {cpu: "1", memory: 4Gi}
+            limits:   {cpu: "2", memory: 4Gi}
+    volumeClaimTemplates:
+    - metadata: {name: elasticsearch-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 100Gi}}
+        storageClassName: ceph-rbd-delete

@@ -1,0 +1,115 @@
+# ELK load tests. Three separate tests, run one at a time while bench/watch-elk.sh is running.
+# Run them in a quiet window (they load the production cluster) or against a copy of the stack.
+#
+# Test A: Elasticsearch raw indexing capacity (no Logstash/Filebeat in the path) with Rally, Elastic's own tool.
+# Test B: Logstash end-to-end: generator -> your Logstash syslog input -> your pipeline -> Elasticsearch.
+# Test C: Filebeat end-to-end: pods writing JSON logs to stdout -> Filebeat -> (your output) -> Elasticsearch.
+#
+# Comparing A with B/C tells you where the bottleneck is: if B tops out far below A, it is Logstash
+# (workers, ruby filters, queue disk); if A itself is low, it is Elasticsearch (heap, CPU, CephFS).
+---
+# ---------- Test A: Rally ----------
+# Needs: the elastic user password in a secret, and internet access to download the track and its data
+# (~1.2GB). Air-gapped? Run once somewhere with internet, then copy ~/.rally into a PVC and add --offline.
+#   kubectl -n logging create secret generic rally-es --from-literal=password="$(kubectl -n logging get secret elasticsearch-es-elastic-user -o go-template='{{.data.elastic | base64decode}}')"
+# Rally creates indices logs-181998, logs-191998, ... and leaves them. Afterwards: DELETE logs-1*,logs-2*
+# (check with GET _cat/indices/logs-1*,logs-2* first so you don't hit your own indices).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: es-rally
+  namespace: logging
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: rally
+        image: elastic/rally:2.10.0
+        env:
+        - name: ES_PASSWORD
+          valueFrom: {secretKeyRef: {name: rally-es, key: password}}
+        resources:
+          requests: {cpu: "4", memory: 4Gi}
+          limits:   {cpu: "4", memory: 4Gi}
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          esrally race --track=http_logs --challenge=append-no-conflicts-index-only \
+            --pipeline=benchmark-only \
+            --target-hosts=elasticsearch-es-http.logging.svc:9200 \
+            --client-options="use_ssl:true,verify_certs:false,basic_auth_user:'elastic',basic_auth_password:'${ES_PASSWORD}'" \
+            --track-params="bulk_size:5000,bulk_indexing_clients:8,number_of_shards:2,number_of_replicas:1" \
+            --on-error=abort --kill-running-processes
+          # Read "Mean Throughput" (docs/s) for the index-append task, and the error rate (must be 0%).
+          # Re-run with bulk_indexing_clients:4 / 16 to find the knee of the curve.
+---
+# ---------- Test B: Logstash syslog end-to-end ----------
+# Uses YOUR Logstash image (already in your registry) with the generator input, sending syslog lines over TCP
+# to your Logstash syslog Service. Fill in SYSLOG_HOST/SYSLOG_PORT from: kubectl -n logging get svc
+# If your input is UDP-only, change the output to: udp { host => ... port => ... }
+# Each replica sends as fast as it can; scale replicas (1, 2, 4) to find saturation.
+# Every test line contains "LOADTEST" so you can find and delete the docs afterwards (delete_by_query).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ls-loadgen
+  namespace: logging
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ls-loadgen}}
+  template:
+    metadata:
+      labels: {app: ls-loadgen}
+      annotations:
+        co.elastic.logs/enabled: "false"   # don't let Filebeat ship the generator's own logs
+    spec:
+      containers:
+      - name: gen
+        image: repo.nps.local:5000/elastic/logstash-syslog-ruby-upd:8.12.0
+        env:
+        - {name: SYSLOG_HOST, value: "REPLACE-logstash-syslog-service.logging.svc"}
+        - {name: SYSLOG_PORT, value: "REPLACE-port"}
+        - {name: LS_JAVA_OPTS, value: "-Xms512m -Xmx512m"}
+        resources:
+          requests: {cpu: "1", memory: 1Gi}
+          limits:   {cpu: "2", memory: 1Gi}
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          exec bin/logstash --path.data /tmp/lsdata -e '
+            input { generator { count => 0 lines => [
+              "<134>1 2026-10-19T10:00:00.000Z fw01 kernel - - - LOADTEST action=allow src=10.1.2.3 dst=10.4.5.6 sport=51515 dport=443 proto=tcp bytes=1234",
+              "<131>1 2026-10-19T10:00:00.000Z app07 nginx 1234 - - LOADTEST GET /api/v1/orders/42 status=500 rt=0.231 ua=\"curl/8.0\""
+            ] } }
+            output { tcp { host => "${SYSLOG_HOST}" port => "${SYSLOG_PORT}" codec => line { format => "%{message}" } } }'
+---
+# ---------- Test C: Filebeat end-to-end ----------
+# flog writes fake JSON access logs to stdout; Filebeat on each node picks them up like any container log.
+# 4 replicas x ~2,000 lines/s = ~8,000 events/s. Raise replicas or lower -d to step the load up.
+# Afterwards delete them by kubernetes.labels.app : flog-loadgen.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flog-loadgen
+  namespace: logging
+spec:
+  replicas: 4
+  selector: {matchLabels: {app: flog-loadgen}}
+  template:
+    metadata:
+      labels: {app: flog-loadgen}
+    spec:
+      topologySpreadConstraints:          # spread so every node's Filebeat gets load, not just one
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector: {matchLabels: {app: flog-loadgen}}
+      containers:
+      - name: flog
+        image: mingrammer/flog:0.4.3
+        args: ["-f", "json", "-l", "-d", "500us"]
+        resources:
+          requests: {cpu: 200m, memory: 64Mi}
+          limits:   {cpu: 500m, memory: 64Mi}

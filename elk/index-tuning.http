@@ -1,0 +1,75 @@
+# Run in Kibana > Dev Tools. Index-level settings that raise indexing TPS and keep the hot tier healthy.
+# Adjust the retention (delete.min_age) to what your disks can hold.
+
+# 0) See what you have first: which templates/data streams your Logstash and Filebeat write to
+GET _cat/templates?v&s=name
+GET _data_stream?filter_path=data_streams.name,data_streams.template,data_streams.ilm_policy
+GET _cat/indices?v&s=store.size:desc&h=index,pri,rep,docs.count,store.size,pri.store.size
+GET _cat/shards?v&s=store:desc&h=index,shard,prirep,state,store,node
+
+# 1) Lifecycle: rollover on size so shards stay 10-50GB, move to warm, delete
+PUT _ilm/policy/logs-hot-warm
+{
+  "policy": {
+    "phases": {
+      "hot": {
+        "actions": {
+          "rollover": { "max_primary_shard_size": "30gb", "max_age": "1d" },
+          "set_priority": { "priority": 100 }
+        }
+      },
+      "warm": {
+        "min_age": "2d",
+        "actions": {
+          "forcemerge": { "max_num_segments": 1, "index_codec": "best_compression" },
+          "set_priority": { "priority": 50 }
+        }
+      },
+      "delete": {
+        "min_age": "14d",
+        "actions": { "delete": {} }
+      }
+    }
+  }
+}
+
+# 2) Settings for log indices.
+#    refresh_interval 30s: the default 1s makes a new searchable segment every second per shard; for logs you
+#    read later (and a NIGHTLY report) 30s is invisible to users and typically lifts indexing throughput a lot.
+#    number_of_shards 2 x 1 replica = 4 shards per index spread over the 4 hot nodes.
+PUT _component_template/logs-perf-settings
+{
+  "template": {
+    "settings": {
+      "index.refresh_interval": "30s",
+      "index.number_of_shards": 2,
+      "index.number_of_replicas": 1,
+      "index.lifecycle.name": "logs-hot-warm",
+      "index.routing.allocation.include._tier_preference": "data_hot",
+      "index.mapping.total_fields.limit": 2000,
+      "index.unassigned.node_left.delayed_timeout": "5m"
+    }
+  }
+}
+
+# 3) Add "logs-perf-settings" as the LAST entry of composed_of in the index template your logs actually use
+#    (from step 0), e.g.:
+#      GET _index_template/<your-template>
+#      PUT _index_template/<your-template>   { ...same body..., "composed_of": [ ..., "logs-perf-settings" ] }
+#    New settings apply from the next rollover. To apply refresh_interval to today's write index right away:
+#      PUT <current-write-index>/_settings { "index.refresh_interval": "30s" }
+
+# 4) Cluster-level: delayed reallocation avoids copying shards around when a pod just restarts
+PUT _cluster/settings
+{
+  "persistent": {
+    "cluster.routing.allocation.node_concurrent_recoveries": 2,
+    "indices.recovery.max_bytes_per_sec": "100mb"
+  }
+}
+
+# 5) Health checks to re-run after every change
+GET _cluster/health?filter_path=status,number_of_nodes,unassigned_shards,active_shards_percent_as_number
+GET _cat/nodes?v&h=name,node.role,heap.percent,ram.percent,cpu,load_1m,disk.used_percent
+GET _cat/thread_pool/write,search?v&h=node_name,name,active,queue,rejected
+GET _nodes/stats/breaker?filter_path=nodes.*.breakers.parent

@@ -1,0 +1,123 @@
+# Tuned overrides for the bitnami/redis Helm chart 20.2.1 (what your redis-node StatefulSet was rendered from).
+# Layer it ON TOP of your current values so nothing else changes:
+#
+#   helm get values redis -n caching > values-current.yaml
+#   helm diff upgrade redis bitnami/redis --version 20.2.1 -n caching -f values-current.yaml -f values-tuned.yaml   # if helm-diff is installed
+#   helm upgrade redis bitnami/redis --version 20.2.1 -n caching -f values-current.yaml -f values-tuned.yaml
+#
+# Sentinel keeps its own runtime state, so quorum/timeouts also need live-sentinel-changes.sh (or a full rolling restart).
+
+architecture: replication
+
+# 1) Pin the image. You run docker.io/bitnami/redis:latest today, which silently changes version on every node
+#    reschedule (and Bitnami changed its free image catalog in 2025, so unpinned tags can move or disappear).
+#    Pin to exactly what runs now, mirrored into your registry:
+#      kubectl -n caching get pod redis-node-0 -o jsonpath='{range .status.containerStatuses[*]}{.name}{"  "}{.imageID}{"\n"}{end}'
+image:
+  registry: repo.nps.local:5000
+  repository: bitnami/redis
+  digest: "sha256:REPLACE_WITH_RUNNING_REDIS_DIGEST"
+  pullPolicy: IfNotPresent
+
+# 2) Auth is OFF today (ALLOW_EMPTY_PASSWORD=yes, protected-mode no). Turn it on only together with a client
+#    change, otherwise every client breaks. Kept commented so this file is safe to apply as-is.
+# auth:
+#   enabled: true
+#   sentinel: true
+#   existingSecret: redis-auth
+#   existingSecretPasswordKey: redis-password
+
+commonConfiguration: |-
+  # --- persistence (AOF, as you run today) ---
+  appendonly yes
+  appendfsync everysec
+  save ""
+  aof-use-rdb-preamble yes
+  auto-aof-rewrite-percentage 100
+  auto-aof-rewrite-min-size 512mb
+  # --- memory: today there is NO maxmemory, so Redis grows until the 8Gi limit OOM-kills it.
+  # AOF rewrite forks the process; copy-on-write can need up to ~2x under heavy writes, so keep ~40% headroom.
+  maxmemory 4800mb
+  # noeviction = writes fail loudly when full instead of silently dropping keys (right for AOF-persisted data).
+  # If this Redis is a pure cache, use allkeys-lru instead.
+  maxmemory-policy noeviction
+  lazyfree-lazy-eviction yes
+  lazyfree-lazy-expire yes
+  lazyfree-lazy-server-del yes
+  replica-lazy-flush yes
+  # --- replication / split-brain protection ---
+  # A partitioned old master stops accepting writes instead of accepting writes that get thrown away after failover.
+  min-replicas-to-write 1
+  min-replicas-max-lag 10
+  # Default backlog is 1mb: any blip forces a FULL resync (fork + full copy over Ceph). 256mb allows partial resync.
+  repl-backlog-size 256mb
+  repl-diskless-sync yes
+  client-output-buffer-limit replica 1gb 512mb 120
+  # --- throughput ---
+  # Threaded I/O helps with many concurrent clients. A/B it with the benchmark (try 1, 2, 3).
+  io-threads 2
+  tcp-backlog 511
+  latency-monitor-threshold 50
+
+master:
+  disableCommands: [FLUSHDB, FLUSHALL]   # same as your current rename-command lines
+
+replica:
+  # 3 nodes (1 master + 2 replicas, each with a sentinel) survive one node loss, put less replication load on
+  # the master than 5, and fit hard anti-affinity on a small cluster. Keep 5 only if you have >=5 worker nodes
+  # and read from replicas. Scaling down needs the steps in live-sentinel-changes.sh.
+  replicaCount: 3
+  disableCommands: [FLUSHDB, FLUSHALL]
+  # Today: request 2Gi / limit 8Gi. Under node memory pressure the kubelet evicts/OOM-kills Burstable pods first,
+  # and the master is the one using the most memory. Guaranteed memory = stable.
+  resources:
+    requests:
+      cpu: "2"
+      memory: 8Gi
+    limits:
+      cpu: "3"
+      memory: 8Gi
+  # Today: preferred anti-affinity with weight 1, so several Redis pods (even master + replicas) can share a node.
+  podAntiAffinityPreset: hard
+  # The preStop hook pauses writes for up to 22s and waits up to 20s for failover; 30s grace can kill it midway.
+  terminationGracePeriodSeconds: 60
+  persistence:
+    enabled: true
+    storageClass: ceph-rbd-delete   # block storage: correct choice for AOF, keep it
+    size: 50Gi
+  pdb:
+    create: true
+    maxUnavailable: 1
+
+sentinel:
+  enabled: true
+  masterSet: npsmaster
+  image:
+    registry: repo.nps.local:5000
+    repository: bitnami/redis-sentinel
+    digest: "sha256:REPLACE_WITH_RUNNING_SENTINEL_DIGEST"
+  # Today down-after-milliseconds is 60000: a dead master means ~60-70s of failed writes before failover even starts.
+  quorum: 2                       # majority of 3 sentinels
+  downAfterMilliseconds: 10000
+  failoverTimeout: 60000
+  parallelSyncs: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 192Mi
+
+# Kernel settings Redis warns about at startup (check: kubectl -n caching logs redis-node-0 -c redis | grep -i warning)
+sysctl:
+  enabled: true
+  mountHostSys: true
+  command:
+    - /bin/sh
+    - -c
+    - sysctl -w net.core.somaxconn=4096 && echo never > /host-sys/kernel/mm/transparent_hugepage/enabled
+
+# Exporter sidecar so you can see ops/sec, memory, AOF fsync delays and replication lag in Prometheus/Grafana.
+metrics:
+  enabled: true
